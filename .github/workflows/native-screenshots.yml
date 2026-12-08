@@ -1,0 +1,209 @@
+name: Pitch Counter Pro review screenshot
+on:
+  push:
+    branches: [pro-review-screenshot]
+    paths: [.github/workflows/native-screenshots.yml]
+permissions:
+  contents: read
+concurrency:
+  group: pitch-counter-pro-review
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b1af90c605d3611ce650c7896c49803c5b4bcf65
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install locked dependencies and validate
+        run: |
+          npm ci
+          npm run lint
+          npx tsc --noEmit
+          npm test -- --runInBand
+      - name: Generate native project with Expo
+        run: npx expo prebuild --platform ios
+      - name: Prepare simulator and native UI test harness
+        shell: bash
+        run: |
+          mkdir -p captures
+          xcodebuild -version > captures/toolchain.txt
+          git rev-parse HEAD > captures/source-commit.txt
+          xcrun simctl list devices available -j > captures/devices.json
+          python3 - <<'PY'
+          import json, subprocess, os
+          data=json.load(open('captures/devices.json'))
+          choices=[(k,d) for k,v in data['devices'].items() for d in v if d['name'] in ['iPhone 17 Pro','iPhone 16 Pro','iPhone 18 Pro']]
+          if not choices: raise SystemExit('No required-size iPhone Pro simulator installed')
+          choices.sort(key=lambda kv:(kv[0].endswith('iOS-26-2'),kv[0],kv[1]['name']),reverse=True)
+          runtime,device=choices[0]
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('SIM_ID='+device['udid']+'\n')
+          json.dump({'runtime':runtime,'device':device},open('captures/device-used.json','w'),indent=2)
+          subprocess.run(['xcrun','simctl','boot',device['udid']],check=False)
+          subprocess.run(['xcrun','simctl','bootstatus',device['udid'],'-b'],check=True)
+          subprocess.run(['xcrun','simctl','ui',device['udid'],'appearance','light'],check=True)
+          subprocess.run(['xcrun','simctl','status_bar',device['udid'],'override','--time','9:41','--dataNetwork','wifi','--wifiMode','active','--wifiBars','3','--batteryState','charged','--batteryLevel','100'],check=True)
+          PY
+          mkdir -p ios/LaunchCaptureTests
+          cat > ios/LaunchCaptureTests/PitchCounterPro.storekit <<'STOREKIT'
+          {
+            "identifier": "PCPRO001",
+            "nonRenewingSubscriptions": [],
+            "products": [
+              {
+                "displayPrice": "9.99",
+                "familyShareable": false,
+                "internalID": "PCPRO002",
+                "localizations": [
+                  {
+                    "description": "Unlimited signed reports. One-time purchase.",
+                    "displayName": "Pitch Counter Pro",
+                    "locale": "en_US"
+                  }
+                ],
+                "productID": "com.kajonesco.pitchcounter.pro",
+                "referenceName": "Pitch Counter Pro",
+                "type": "NonConsumable"
+              }
+            ],
+            "settings": {
+              "_applicationInternalID": "",
+              "_developerTeamID": "",
+              "_failTransactionsEnabled": false,
+              "_locale": "en_US",
+              "_storefront": "USA",
+              "_storeKitErrors": []
+            },
+            "subscriptionGroups": [],
+            "version": {
+              "major": 4,
+              "minor": 0
+            }
+          }
+          STOREKIT
+          cat > ios/LaunchCaptureTests/LaunchCaptureTests.swift <<'SWIFT'
+          import XCTest
+          import StoreKitTest
+          final class LaunchCaptureTests: XCTestCase {
+            let app = XCUIApplication(bundleIdentifier: "com.kajonesco.pitchcounter")
+            var store: SKTestSession!
+            override func setUpWithError() throws {
+              continueAfterFailure = false
+              store = try SKTestSession(configurationFileNamed: "PitchCounterPro")
+              store.resetToDefaultState()
+              store.clearTransactions()
+              store.disableDialogs = true
+              app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+              app.launch()
+            }
+            func capture(_ name: String) throws {
+              Thread.sleep(forTimeInterval: 1)
+              let image = XCUIScreen.main.screenshot()
+              let attachment = XCTAttachment(screenshot: image)
+              attachment.name = name
+              attachment.lifetime = .keepAlways
+              add(attachment)
+              try image.pngRepresentation.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("pitch-counter-native-\(name).png"))
+            }
+            func testNativePaywallAndLocalStoreKit() throws {
+              let skip = app.buttons["Not now"]
+              XCTAssertTrue(skip.waitForExistence(timeout: 40), app.debugDescription)
+              let buy = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Unlock Pro", "$9.99")).firstMatch
+              XCTAssertTrue(buy.waitForExistence(timeout: 40), app.debugDescription)
+              XCTAssertTrue(buy.isEnabled, app.debugDescription)
+              XCTAssertTrue(app.buttons["Restore Purchases"].exists)
+              try capture("01-welcome-pro")
+              skip.tap()
+              let pro = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Pitch Counter Pro")).firstMatch
+              XCTAssertTrue(pro.waitForExistence(timeout: 10), app.debugDescription)
+              pro.tap()
+              XCTAssertTrue(buy.waitForExistence(timeout: 20), app.debugDescription)
+              try capture("iap-review-pro-9-99")
+              buy.tap()
+              let done = app.buttons["Done"]
+              XCTAssertTrue(done.waitForExistence(timeout: 30), app.debugDescription)
+              XCTAssertTrue(app.staticTexts["Pitch Counter Pro is unlocked"].exists)
+              try capture("test-local-storekit-unlocked")
+              done.tap()
+              app.terminate(); app.launch()
+              XCTAssertTrue(pro.waitForExistence(timeout: 20), app.debugDescription)
+              pro.tap()
+              XCTAssertTrue(app.staticTexts["Pitch Counter Pro is unlocked"].waitForExistence(timeout: 10))
+              try capture("test-unlock-persisted")
+            }
+          }
+          SWIFT
+          cat > /tmp/create-capture-target.rb <<'RUBY'
+          require 'xcodeproj'
+          ppath=Dir['ios/*.xcodeproj'].first
+          p=Xcodeproj::Project.open(ppath)
+          app=p.targets.find { |t| t.product_type == 'com.apple.product-type.application' }
+          target=p.new_target(:ui_test_bundle,'LaunchCaptureTests',:ios,'16.4')
+          group=p.main_group.new_group('LaunchCaptureTests','LaunchCaptureTests')
+          target.source_build_phase.add_file_reference(group.new_file('LaunchCaptureTests.swift'))
+          target.resources_build_phase.add_file_reference(group.new_file('PitchCounterPro.storekit'))
+          target.add_dependency(app)
+          target.build_configurations.each do |c|
+            c.build_settings['PRODUCT_BUNDLE_IDENTIFIER']='com.kajonesco.pitchcounter.capturetests'
+            c.build_settings['PRODUCT_NAME']='LaunchCaptureTests'
+            c.build_settings['PRODUCT_MODULE_NAME']='LaunchCaptureTests'
+            c.build_settings['ONLY_ACTIVE_ARCH']='YES'
+            c.build_settings['GENERATE_INFOPLIST_FILE']='YES'
+            c.build_settings['SWIFT_VERSION']='5.0'
+            c.build_settings['TEST_TARGET_NAME']=app.name
+            c.build_settings['CODE_SIGNING_ALLOWED']='NO'
+            c.build_settings['TARGETED_DEVICE_FAMILY']='1'
+          end
+          p.save
+          scheme=Xcodeproj::XCScheme.new
+          scheme.add_build_target(app)
+          scheme.add_test_target(target)
+          scheme.set_launch_target(app)
+          scheme.test_action.build_configuration='Release'
+          scheme.launch_action.build_configuration='Release'
+          scheme.save_as(ppath,'LaunchCapture',true)
+          RUBY
+          ruby /tmp/create-capture-target.rb
+      - name: Build and capture genuine simulator UI
+        shell: bash
+        run: |
+          set -o pipefail
+          WORKSPACE=$(find ios -maxdepth 1 -name '*.xcworkspace' -print -quit)
+          xcodebuild test -workspace "$WORKSPACE" -scheme LaunchCapture -configuration Release -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath /tmp/PitchCounterDerived -resultBundlePath captures/LaunchCapture.xcresult CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO ONLY_ACTIVE_ARCH=YES -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 > captures/xcodebuild.log 2>&1 || { tail -100 captures/xcodebuild.log; exit 1; }
+      - name: Collect captures and provenance
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p captures/raw
+          if [ -n "$SIM_ID" ]; then
+            find "$HOME/Library/Developer/CoreSimulator/Devices/$SIM_ID/data/Containers" -name 'pitch-counter-native-*.png' -exec cp {} captures/raw/ \;
+          fi
+          if [ -d captures/LaunchCapture.xcresult ]; then
+            xcrun xcresulttool export attachments --path captures/LaunchCapture.xcresult --output-path captures/attachments || true
+            xcrun xcresulttool get test-results summary --path captures/LaunchCapture.xcresult > captures/test-summary.json || true
+          fi
+          python3 - <<'PY'
+          import pathlib,hashlib,json
+          rows=[{'file':p.name,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in pathlib.Path('captures/raw').glob('*.png')]
+          json.dump({'sourceCommit':'b1af90c605d3611ce650c7896c49803c5b4bcf65','method':'XCUITest native iOS simulator; unmodified application source; local Apple StoreKit configuration','physicalDeviceTest':False,'screenshots':rows},open('captures/provenance.json','w'),indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pitch-counter-native-captures
+          path: |
+            captures/raw
+            captures/attachments
+            captures/*.json
+            captures/*.txt
+            captures/xcodebuild.log
+          retention-days: 3
+          compression-level: 6
