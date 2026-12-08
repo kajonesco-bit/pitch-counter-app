@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   capture:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       CI: '1'
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Warm iOS simulator before native generation
+      - name: Select simulator and record provenance
         shell: bash
         run: |
           mkdir -p captures
@@ -39,9 +39,6 @@ jobs:
           runtime,device=choices[0]
           with open(os.environ['GITHUB_ENV'],'a') as f: f.write('SIM_ID='+device['udid']+'\n')
           json.dump({'runtime':runtime,'device':device},open('captures/device-used.json','w'),indent=2)
-          subprocess.run(['open','-a','Simulator','--args','-CurrentDeviceUDID',device['udid']],check=False,timeout=45)
-          try: subprocess.run(['xcrun','simctl','boot',device['udid']],check=False,timeout=120)
-          except subprocess.TimeoutExpired: print('Initial simulator boot command timed out; readiness check follows native generation',flush=True)
           PY
       - name: Install locked dependencies
         run: |
@@ -60,6 +57,7 @@ jobs:
           chosen=json.load(open('captures/device-used.json'))
           device=chosen['device']; runtime=chosen['runtime']
           def ready(d):
+            subprocess.run(['open','-a','Simulator','--args','-CurrentDeviceUDID',d['udid']],check=False,timeout=45)
             subprocess.run(['xcrun','simctl','bootstatus',d['udid'],'-b'],check=True,timeout=480)
           try: ready(device)
           except (subprocess.TimeoutExpired,subprocess.CalledProcessError) as e:
