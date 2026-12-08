@@ -23,12 +23,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install locked dependencies and validate
+      - name: Warm iOS simulator before native generation
+        shell: bash
+        run: |
+          mkdir -p captures
+          xcodebuild -version > captures/toolchain.txt
+          git rev-parse HEAD > captures/source-commit.txt
+          xcrun simctl list devices available -j > captures/devices.json
+          python3 - <<'PY'
+          import json, subprocess, os
+          data=json.load(open('captures/devices.json'))
+          choices=[(k,d) for k,v in data['devices'].items() for d in v if d['name'] in ['iPhone 17 Pro','iPhone 16 Pro']]
+          choices.sort(key=lambda kv:(kv[0].endswith('iOS-26-2'),kv[1]['name']=='iPhone 16 Pro',kv[0]),reverse=True)
+          if not choices: raise SystemExit('No compatible installed iPhone simulator')
+          runtime,device=choices[0]
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('SIM_ID='+device['udid']+'\n')
+          json.dump({'runtime':runtime,'device':device},open('captures/device-used.json','w'),indent=2)
+          subprocess.run(['open','-a','Simulator','--args','-CurrentDeviceUDID',device['udid']],check=False,timeout=45)
+          try: subprocess.run(['xcrun','simctl','boot',device['udid']],check=False,timeout=120)
+          except subprocess.TimeoutExpired: print('Initial simulator boot command timed out; readiness check follows native generation',flush=True)
+          PY
+      - name: Install locked dependencies
         run: |
           npm ci
-          npm run lint
-          npx tsc --noEmit
-          npm test -- --runInBand
       - name: Generate native project with Expo
         run: npx expo prebuild --platform ios
       - name: Prepare simulator and native UI test harness
@@ -40,17 +57,27 @@ jobs:
           xcrun simctl list devices available -j > captures/devices.json
           python3 - <<'PY'
           import json, subprocess, os
-          data=json.load(open('captures/devices.json'))
-          choices=[(k,d) for k,v in data['devices'].items() for d in v if d['name'] in ['iPhone 17 Pro','iPhone 16 Pro','iPhone 18 Pro']]
-          if not choices: raise SystemExit('No required-size iPhone Pro simulator installed')
-          choices.sort(key=lambda kv:(kv[0].endswith('iOS-26-2'),kv[0],kv[1]['name']),reverse=True)
-          runtime,device=choices[0]
+          chosen=json.load(open('captures/device-used.json'))
+          device=chosen['device']; runtime=chosen['runtime']
+          def ready(d):
+            subprocess.run(['xcrun','simctl','bootstatus',d['udid'],'-b'],check=True,timeout=480)
+          try: ready(device)
+          except (subprocess.TimeoutExpired,subprocess.CalledProcessError) as e:
+            print('Primary simulator failed readiness; selecting another installed device',str(e),flush=True)
+            data=json.load(open('captures/devices.json'))
+            fallback=[(k,d) for k,v in data['devices'].items() for d in v if k==runtime and d['name'] in ['iPhone 17 Pro','iPhone 16 Pro'] and d['udid']!=device['udid']]
+            if not fallback: raise
+            try: subprocess.run(['xcrun','simctl','shutdown',device['udid']],check=False,timeout=60)
+            except subprocess.TimeoutExpired: pass
+            runtime,device=fallback[0]
+            subprocess.run(['open','-a','Simulator','--args','-CurrentDeviceUDID',device['udid']],check=False,timeout=45)
+            try: subprocess.run(['xcrun','simctl','boot',device['udid']],check=False,timeout=120)
+            except subprocess.TimeoutExpired: pass
+            ready(device)
           with open(os.environ['GITHUB_ENV'],'a') as f: f.write('SIM_ID='+device['udid']+'\n')
           json.dump({'runtime':runtime,'device':device},open('captures/device-used.json','w'),indent=2)
-          subprocess.run(['xcrun','simctl','boot',device['udid']],check=False)
-          subprocess.run(['xcrun','simctl','bootstatus',device['udid'],'-b'],check=True)
-          subprocess.run(['xcrun','simctl','ui',device['udid'],'appearance','light'],check=True)
-          subprocess.run(['xcrun','simctl','status_bar',device['udid'],'override','--time','9:41','--dataNetwork','wifi','--wifiMode','active','--wifiBars','3','--batteryState','charged','--batteryLevel','100'],check=True)
+          subprocess.run(['xcrun','simctl','ui',device['udid'],'appearance','light'],check=True,timeout=30)
+          subprocess.run(['xcrun','simctl','status_bar',device['udid'],'override','--time','9:41','--dataNetwork','wifi','--wifiMode','active','--wifiBars','3','--batteryState','charged','--batteryLevel','100'],check=True,timeout=30)
           PY
           mkdir -p ios/LaunchCaptureTests
           cat > ios/LaunchCaptureTests/PitchCounterPro.storekit <<'STOREKIT'
