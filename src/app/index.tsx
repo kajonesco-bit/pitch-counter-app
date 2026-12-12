@@ -1,3 +1,4 @@
+import { FeedbackLinks } from '../FeedbackLinks';
 import Constants from 'expo-constants';
 import { Link, router } from 'expo-router';
 import { useEffect, useMemo } from 'react';
@@ -90,6 +91,7 @@ export default function GamesScreen() {
                 : `${freeReportsRemaining(appState)} of ${FREE_SIGNED_REPORTS} free signed reports left · Restore Purchases`}
             </Text>
           </Pressable>
+          <FeedbackLinks color={colors.blue} />
           <Link href="/privacy" style={styles.privacyLink}>Privacy Policy</Link>
         </View>
       }
