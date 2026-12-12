@@ -1,7 +1,7 @@
 import { FeedbackLinks } from '../FeedbackLinks';
 import Constants from 'expo-constants';
-import { Link, router } from 'expo-router';
-import { useEffect, useMemo } from 'react';
+import { Link, router, useFocusEffect } from 'expo-router';
+import { useCallback, useMemo } from 'react';
 import { FlatList, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Button, Card, colors, StatusBadge, styles as ui } from '../components/ui';
@@ -17,14 +17,14 @@ export default function GamesScreen() {
   const appState = useAppState();
 
   // Introduce Pro once, on this list screen only (never during counting). Always dismissible.
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (appStateStore().getState().onboardingSeen) return;
     const timer = setTimeout(() => {
       appStateStore().markOnboardingSeen();
       if (!appStateStore().getState().pro.owned) router.navigate({ pathname: '/pro', params: { reason: 'welcome' } });
     }, 700);
     return () => clearTimeout(timer);
-  }, []);
+  }, []));
   const list = useMemo(
     () => Object.values(games).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     [games]
